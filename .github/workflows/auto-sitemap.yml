@@ -1,0 +1,109 @@
+name: Auto-Update Sitemap & Notify Bing
+
+on:
+  push:
+    branches: [ main ]
+    paths:
+      - '**.html'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  update-sitemap:
+    runs-on: ubuntu-latest
+    env:
+      SITE_URL: "https://sagarlshah.github.io"
+      INDEXNOW_KEY: "91cf300697e44039b982c15e9ebad0ed"
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Generate sitemap.xml
+        run: |
+          python3 - << 'EOF'
+          import os, subprocess, urllib.parse
+          from datetime import date
+          from xml.sax.saxutils import escape
+
+          site_url = os.environ["SITE_URL"].rstrip("/")
+          urls = []
+
+          for root, dirs, files in os.walk("."):
+              dirs[:] = [d for d in dirs if not d.startswith(".")]
+              for f in sorted(files):
+                  if not f.endswith(".html") or f == "404.html" or f.startswith("google"):
+                      continue
+                  rel_path = os.path.relpath(os.path.join(root, f), ".").replace("\\", "/")
+                  lastmod = subprocess.check_output(
+                      ["git", "log", "-1", "--format=%cs", "--", rel_path],
+                      text=True
+                  ).strip() or date.today().isoformat()
+
+                  if rel_path == "index.html":
+                      loc = f"{site_url}/"
+                  else:
+                      encoded = "/".join(urllib.parse.quote(p) for p in rel_path.split("/"))
+                      loc = f"{site_url}/{encoded}"
+                  urls.append((loc, lastmod))
+
+          urls.sort(key=lambda x: (0 if x[0] == f"{site_url}/" else 1, x[0]))
+
+          lines = [
+              '<?xml version="1.0" encoding="UTF-8"?>',
+              '<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">'
+          ]
+          for loc, lastmod in urls:
+              lines.append("  <url>")
+              lines.append(f"    <loc>{escape(loc)}</loc>")
+              lines.append(f"    <lastmod>{lastmod}</lastmod>")
+              lines.append("  </url>")
+          lines.append("</urlset>\n")
+
+          with open("sitemap.xml", "w", encoding="utf-8") as fh:
+              fh.write("\n".join(lines))
+          EOF
+
+      - name: Commit updated sitemap.xml
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add sitemap.xml
+          git diff --staged --quiet || (git commit -m "chore: auto-update sitemap.xml" && git push)
+
+      - name: Wait for GitHub Pages deploy and ping Bing via IndexNow
+        if: env.INDEXNOW_KEY != ''
+        run: |
+          sleep 60
+          python3 - << 'EOF'
+          import os, json, urllib.parse, urllib.request
+          import xml.etree.ElementTree as ET
+
+          site_url = os.environ["SITE_URL"].rstrip("/")
+          key = os.environ["INDEXNOW_KEY"].strip()
+          host = urllib.parse.urlparse(site_url).netloc
+
+          tree = ET.parse("sitemap.xml")
+          ns = {"sm": "http://www.sitemaps.org/schemas/sitemap/0.9"}
+          url_list = [el.text for el in tree.findall(".//sm:loc", ns) if el.text]
+
+          payload = json.dumps({
+              "host": host,
+              "key": key,
+              "keyLocation": f"{site_url}/{key}.txt",
+              "urlList": url_list
+          }).encode("utf-8")
+
+          req = urllib.request.Request(
+              "https://api.indexnow.org/indexnow",
+              data=payload,
+              headers={"Content-Type": "application/json; charset=utf-8"},
+              method="POST"
+          )
+          with urllib.request.urlopen(req, timeout=15) as resp:
+              print(f"IndexNow accepted with HTTP {resp.status} for {len(url_list)} URLs")
+          EOF
